@@ -1,0 +1,24 @@
+# Virtual environment & Python cache
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Backup & temporary files
+*.bak
+*.tmp
+*.log
+
+# Secrets (JANGAN pernah commit ke GitHub)
+.streamlit/secrets.toml
+
+# Data Excel, CSV, PDF, arsip sensitif (JANGAN upload data peserta ke repo)
+*.xlsx
+*.xls
+*.csv
+*.pdf
+*.zip
+
+# Abaikan semua Word kecuali 1 file template utama
+*.docx
+!Surat_Umpan_Balik_Capaian_PIPP_RS_Oktober_2026 revisi.docx
