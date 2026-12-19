@@ -211,29 +211,94 @@ def read_main(upload):
     return pd.DataFrame(rows), sheet_name
 
 
-def _parse_entry_value_raw(v):
-    if v is None or pd.isna(v):
-        return pd.NaT
-    if isinstance(v, (datetime, pd.Timestamp)):
-        return pd.Timestamp(v)
-    # Teks dd/mm/yyyy atau format tanggal lain
-    dt = pd.to_datetime(v, dayfirst=True, errors="coerce")
-    return dt
+def _infer_str_dayfirst(series, default_dayfirst=True):
+    """Deteksi apakah string tanggal (dd/mm vs mm/dd) dalam satu kolom lebih cenderung MM/DD atau DD/MM."""
+    first_gt12 = 0
+    second_gt12 = 0
+    for v in series:
+        if not isinstance(v, str):
+            continue
+        m = re.match(r"^\s*(\d{1,4})[/-](\d{1,2})[/-](\d{1,4})", v)
+        if not m:
+            continue
+        p1, p2 = m.group(1), m.group(2)
+        if len(p1) == 4:
+            continue  # ISO YYYY-MM-DD
+        a, b = int(p1), int(p2)
+        if a > 12 and b <= 12:
+            first_gt12 += 1
+        elif b > 12 and a <= 12:
+            second_gt12 += 1
+    if second_gt12 > 0 and first_gt12 == 0:
+        return False
+    if first_gt12 > 0 and second_gt12 == 0:
+        return True
+    return default_dayfirst
 
 
-def _parse_birth_value(v):
-    if v is None or pd.isna(v):
-        return pd.NaT
-    if isinstance(v, (datetime, pd.Timestamp)):
-        return pd.Timestamp(v)
-    dt = pd.to_datetime(v, dayfirst=False, errors="coerce")
-    if pd.isna(dt):
-        dt = pd.to_datetime(v, dayfirst=True, errors="coerce")
-    return dt
+def _parse_date_series(series, prefer_dayfirst=True):
+    """Parse kolom tanggal menjadi (Series[Timestamp], Series[bool excel_native_dt])."""
+    is_dt_mask = series.map(lambda v: isinstance(v, (datetime, pd.Timestamp)))
+    result = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    if bool(is_dt_mask.any()):
+        result.loc[is_dt_mask] = pd.to_datetime(series.loc[is_dt_mask], errors="coerce")
+
+    str_mask = (~is_dt_mask) & series.notna()
+    if bool(str_mask.any()):
+        dayfirst = _infer_str_dayfirst(series.loc[str_mask], default_dayfirst=prefer_dayfirst)
+        raw_str = series.loc[str_mask].astype(str).str.strip()
+        non_empty_mask = raw_str != ""
+        if bool(non_empty_mask.any()):
+            sub = raw_str.loc[non_empty_mask]
+            try:
+                parsed = pd.to_datetime(sub, dayfirst=dayfirst, format="mixed", errors="coerce")
+            except TypeError:
+                parsed = pd.to_datetime(sub, dayfirst=dayfirst, errors="coerce")
+            still_nat = parsed.isna()
+            if bool(still_nat.any()):
+                try:
+                    fallback = pd.to_datetime(
+                        sub.loc[still_nat],
+                        dayfirst=(not dayfirst),
+                        format="mixed",
+                        errors="coerce",
+                    )
+                except TypeError:
+                    fallback = pd.to_datetime(
+                        sub.loc[still_nat],
+                        dayfirst=(not dayfirst),
+                        errors="coerce",
+                    )
+                parsed.loc[still_nat] = fallback
+            result.loc[sub.index] = parsed
+    return result, is_dt_mask
+
+
+def _swap_month_day_mask(ts_series, candidate_mask):
+    """Tukar bulan dan hari untuk baris candidate_mask yang memiliki month<=12 dan day<=12."""
+    out = ts_series.copy()
+    valid_mask = (
+        candidate_mask
+        & ts_series.notna()
+        & (ts_series.dt.month <= 12)
+        & (ts_series.dt.day <= 12)
+    )
+    if bool(valid_mask.any()):
+        out.loc[valid_mask] = ts_series.loc[valid_mask].map(
+            lambda ts: pd.Timestamp(
+                year=int(ts.year),
+                month=int(ts.day),
+                day=int(ts.month),
+                hour=int(ts.hour),
+                minute=int(ts.minute),
+                second=int(ts.second),
+            )
+        )
+    return out
 
 
 def read_bbl(upload, year, month, normalize_swapped_dates=True):
-    """Baca BBL.xlsx menggunakan openpyxl agar nilai mentah & missing Tanggal Entry terdeteksi akurat."""
+    """Baca Excel BBL menggunakan openpyxl agar nilai mentah, tipe sel Excel, dan tanggal tertukar terdeteksi akurat."""
     if hasattr(upload, "seek"):
         upload.seek(0)
     wb = openpyxl.load_workbook(upload, read_only=True, data_only=True)
@@ -261,65 +326,113 @@ def read_bbl(upload, year, month, normalize_swapped_dates=True):
         df["Nama Rs Entry"].fillna("").astype(str).str.strip().str.upper()
     )
 
-    raw_entry_parsed = df["Tanggal Entry"].map(_parse_entry_value_raw)
-    lahir_parsed = df["Tanggal Lahir Bayi"].map(_parse_birth_value)
+    raw_entry_parsed, entry_dt_mask = _parse_date_series(df["Tanggal Entry"], prefer_dayfirst=True)
+    raw_lahir_parsed, lahir_dt_mask = _parse_date_series(df["Tanggal Lahir Bayi"], prefer_dayfirst=False)
+    has_approval_col = "Tanggal Approval" in df.columns
+    if has_approval_col:
+        raw_app_parsed, app_dt_mask = _parse_date_series(df["Tanggal Approval"], prefer_dayfirst=True)
+    else:
+        raw_app_parsed, app_dt_mask = pd.Series(pd.NaT, index=df.index), pd.Series(False, index=df.index)
 
     missing_entry_count = int(raw_entry_parsed.isna().sum())
     non_null_mask = raw_entry_parsed.notna()
     non_null_count = int(non_null_mask.sum())
 
-    # Validasi bukti pola MM/DD <-> DD/MM tertukar di sumber Excel:
-    # Pola dianggap terbukti hanya bila mayoritas besar (>=80%) baris bertanggal non-null
-    # memiliki day == report_month dengan month != report_month dan <=12 serta setelah dibalik
-    # masuk ke bulan laporan dan memperbaiki konsistensi kronologis terhadap Tanggal Lahir.
-    swap_candidate_mask = (
-        non_null_mask
+    # Validasi bukti pola MM/DD <-> DD/MM tertukar saat CSV US dibuka di Excel regional ID:
+    # Pada file ekspor penuh 1 bulan (mis. November 2026), tanggal 1..12 tersimpan sebagai Excel datetime
+    # dengan day == report_month dan month <= 12, sedangkan tanggal 13..31 tetap berupa string MM/DD/YYYY.
+    # Karena itu rasio bukti diukur pada himpunan sel Excel datetime yang non-invariant (month != day).
+    dt_swappable_mask = (
+        entry_dt_mask
+        & raw_entry_parsed.notna()
         & (raw_entry_parsed.dt.year == int(year))
-        & (raw_entry_parsed.dt.day == int(month))
-        & (raw_entry_parsed.dt.month != int(month))
         & (raw_entry_parsed.dt.month <= 12)
+        & (raw_entry_parsed.dt.day <= 12)
+        & (raw_entry_parsed.dt.month != raw_entry_parsed.dt.day)
     )
+    swap_candidate_mask = dt_swappable_mask & (raw_entry_parsed.dt.day == int(month))
     swap_candidate_count = int(swap_candidate_mask.sum())
+    dt_swappable_count = int(dt_swappable_mask.sum())
     distinct_swapped_days = (
         int(raw_entry_parsed.loc[swap_candidate_mask].dt.month.nunique())
         if swap_candidate_count > 0
         else 0
     )
 
-    swapped_dates = raw_entry_parsed.copy()
-    if swap_candidate_count > 0:
-        swapped_dates.loc[swap_candidate_mask] = raw_entry_parsed.loc[swap_candidate_mask].map(
-            lambda ts: pd.Timestamp(
-                year=int(year),
-                month=int(month),
-                day=int(ts.month),
-                hour=ts.hour,
-                minute=ts.minute,
-                second=ts.second,
-            )
-        )
+    swapped_entry = _swap_month_day_mask(raw_entry_parsed, entry_dt_mask)
+    swapped_lahir_candidate = _swap_month_day_mask(raw_lahir_parsed, lahir_dt_mask)
+    swapped_app_candidate = _swap_month_day_mask(raw_app_parsed, app_dt_mask)
 
     neg_before = int(
-        ((raw_entry_parsed.dt.normalize() - lahir_parsed.dt.normalize()).dt.days < 0).sum()
+        ((raw_entry_parsed.dt.normalize() - raw_lahir_parsed.dt.normalize()).dt.days < 0).sum()
     )
-    neg_after = int(
-        ((swapped_dates.dt.normalize() - lahir_parsed.dt.normalize()).dt.days < 0).sum()
+    neg_entry_only = int(
+        ((swapped_entry.dt.normalize() - raw_lahir_parsed.dt.normalize()).dt.days < 0).sum()
+    )
+    neg_both = int(
+        ((swapped_entry.dt.normalize() - swapped_lahir_candidate.dt.normalize()).dt.days < 0).sum()
     )
 
-    # Bukti pola tertukar tervalidasi bila minimal 10 baris & >= 70% dari non-null bertanggal
-    # memiliki day == month (bulan laporan) dengan >=2 tanggal berbeda, dan neg_after < neg_before.
+    lahir_dt_count = int(lahir_dt_mask.sum())
+    apply_lahir_swap_when_valid = bool(
+        lahir_dt_count > 0
+        and (
+            neg_both < neg_entry_only
+            or (
+                neg_both == neg_entry_only
+                and int((swapped_lahir_candidate > pd.Timestamp(year=int(year), month=int(month), day=days_in_month(int(year), int(month)))).sum())
+                < int((raw_lahir_parsed > pd.Timestamp(year=int(year), month=int(month), day=days_in_month(int(year), int(month)))).sum())
+            )
+        )
+    )
+    effective_swapped_lahir = swapped_lahir_candidate if apply_lahir_swap_when_valid else raw_lahir_parsed
+    neg_after = neg_both if apply_lahir_swap_when_valid else neg_entry_only
+
+    # Corroboration opsional dari kolom "Weekday of Tanggal Entry" jika tersedia di ekspor penuh
+    weekday_total = 0
+    weekday_before = 0
+    weekday_after = 0
+    valid_weekdays = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
+    if "Weekday of Tanggal Entry" in df.columns:
+        wk_series = df["Weekday of Tanggal Entry"].fillna("").astype(str).str.strip()
+        wk_valid_mask = non_null_mask & wk_series.isin(valid_weekdays)
+        weekday_total = int(wk_valid_mask.sum())
+        if weekday_total > 0:
+            weekday_before = int((raw_entry_parsed.loc[wk_valid_mask].dt.day_name() == wk_series.loc[wk_valid_mask]).sum())
+            weekday_after = int((swapped_entry.loc[wk_valid_mask].dt.day_name() == wk_series.loc[wk_valid_mask]).sum())
+
+    # Deteksi baris CSV terpecah akibat newline pada teks status/keterangan
+    broken_csv_continuation_count = 0
+    broken_csv_truncated_count = 0
+    if "Weekday of Tanggal Entry" in df.columns:
+        wk_s = df["Weekday of Tanggal Entry"].fillna("").astype(str).str.strip()
+        broken_csv_continuation_count = int((raw_entry_parsed.isna() & (~wk_s.isin(valid_weekdays))).sum())
+        broken_csv_truncated_count = int((raw_entry_parsed.isna() & wk_s.isin(valid_weekdays)).sum())
+
     swap_ratio = (swap_candidate_count / non_null_count) if non_null_count else 0.0
+    swap_dt_ratio = (swap_candidate_count / dt_swappable_count) if dt_swappable_count else 0.0
+    evidence_improves = (neg_after < neg_before) or (weekday_total > 0 and weekday_after > weekday_before)
     pattern_validated = (
         swap_candidate_count >= 10
-        and swap_ratio >= 0.70
+        and swap_dt_ratio >= 0.80
         and distinct_swapped_days >= 2
-        and neg_after < neg_before
+        and evidence_improves
     )
 
     applied_swap = bool(normalize_swapped_dates and pattern_validated)
+    applied_lahir_swap = bool(applied_swap and apply_lahir_swap_when_valid)
+    applied_app_swap = bool(applied_swap and has_approval_col and int(app_dt_mask.sum()) > 0)
+
     df["Tanggal Entry Raw"] = raw_entry_parsed
-    df["Tanggal Entry"] = swapped_dates if applied_swap else raw_entry_parsed
-    df["Tanggal Lahir"] = lahir_parsed
+    df["Tanggal Lahir Raw"] = raw_lahir_parsed
+    df["Tanggal Entry"] = swapped_entry if applied_swap else raw_entry_parsed
+    df["Tanggal Lahir"] = swapped_lahir_candidate if applied_lahir_swap else raw_lahir_parsed
+    if applied_lahir_swap:
+        df["Tanggal Lahir Bayi"] = df["Tanggal Lahir"]
+    if has_approval_col:
+        df["Tanggal Approval Raw"] = raw_app_parsed
+        df["Tanggal Approval"] = swapped_app_candidate if applied_app_swap else raw_app_parsed
+
     df["Selisih Hari"] = (
         df["Tanggal Entry"].dt.normalize() - df["Tanggal Lahir"].dt.normalize()
     ).dt.days
@@ -347,16 +460,75 @@ def read_bbl(upload, year, month, normalize_swapped_dates=True):
         "total_rows": len(df),
         "non_null_entry_count": non_null_count,
         "missing_entry_count": missing_entry_count,
-        "missing_lahir_count": int(lahir_parsed.isna().sum()),
+        "missing_lahir_count": int(raw_lahir_parsed.isna().sum()),
         "swap_candidate_count": swap_candidate_count,
+        "dt_swappable_count": dt_swappable_count,
         "swap_ratio": swap_ratio,
+        "swap_dt_ratio": swap_dt_ratio,
         "distinct_swapped_days": distinct_swapped_days,
         "neg_before": neg_before,
         "neg_after": neg_after,
+        "weekday_total": weekday_total,
+        "weekday_before": weekday_before,
+        "weekday_after": weekday_after,
+        "applied_lahir_swap": applied_lahir_swap,
+        "applied_app_swap": applied_app_swap,
+        "lahir_dt_count": int((lahir_dt_mask & (raw_lahir_parsed.dt.month <= 12) & (raw_lahir_parsed.dt.day <= 12) & (raw_lahir_parsed.dt.month != raw_lahir_parsed.dt.day)).sum()),
+        "app_dt_count": int((app_dt_mask & (raw_app_parsed.dt.month <= 12) & (raw_app_parsed.dt.day <= 12) & (raw_app_parsed.dt.month != raw_app_parsed.dt.day)).sum()),
+        "broken_csv_continuation_count": broken_csv_continuation_count,
+        "broken_csv_truncated_count": broken_csv_truncated_count,
         "pattern_validated": pattern_validated,
         "applied_swap": applied_swap,
     }
     return df, meta
+
+
+def _fmt_missing_preview(df_sub, cols):
+    """Format sel tabel inspeksi menjadi teks aman tanpa Pandas4Warning atau error tipe Arrow."""
+    sub = df_sub[cols].copy()
+    for col in cols:
+        sub[col] = sub[col].map(
+            lambda v: "Kosong"
+            if pd.isna(v)
+            else (v.strftime("%Y-%m-%d %H:%M:%S") if hasattr(v, "strftime") else str(v))
+        )
+    return sub
+
+
+def build_clean_bbl_excel(bbl_df, sheet_name="BBL_Bersih"):
+    """Ekspor DataFrame BBL yang tanggalnya sudah dinormalisasi menjadi file Excel (.xlsx) rapi."""
+    drop_internal = {"User Entry Norm", "Nama Rs Normal", "Tanggal Entry Raw", "Tanggal Lahir Raw", "Tanggal Approval Raw", "Tanggal Lahir"}
+    export_cols = [c for c in bbl_df.columns if c not in drop_internal]
+    export_df = bbl_df[export_cols].copy()
+
+    if "Tanggal Lahir" in bbl_df.columns and "Tanggal Lahir Bayi" in export_df.columns:
+        export_df["Tanggal Lahir Bayi"] = bbl_df["Tanggal Lahir"]
+
+    wb = openpyxl.Workbook(write_only=False)
+    ws = wb.active
+    ws.title = str(sheet_name)[:31] if sheet_name else "BBL_Bersih"
+    ws.append(export_cols)
+
+    dt_cols = {idx for idx, col in enumerate(export_cols, start=1) if col in ("Tanggal Approval", "Tanggal Entry", "Tanggal Lahir Bayi")}
+    for r_idx, row in enumerate(export_df.itertuples(index=False, name=None), start=2):
+        clean_row = []
+        for c_idx, val in enumerate(row, start=1):
+            if pd.isna(val):
+                clean_row.append(None)
+            elif isinstance(val, pd.Timestamp):
+                clean_row.append(val.to_pydatetime().replace(tzinfo=None))
+            else:
+                clean_row.append(val)
+        ws.append(clean_row)
+        for c_idx in dt_cols:
+            cell = ws.cell(row=r_idx, column=c_idx)
+            if isinstance(cell.value, datetime):
+                cell.number_format = "yyyy-mm-dd hh:mm:ss" if c_idx != export_cols.index("Tanggal Lahir Bayi") + 1 else "yyyy-mm-dd"
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
 
 
 def summarize_bbl_rows(matched_df):
@@ -1718,23 +1890,55 @@ if has_main or has_bbl:
 
         if bbl_meta is not None:
             if bbl_meta["missing_entry_count"] > 0:
+                broken_note = ""
+                if (
+                    bbl_meta.get("broken_csv_truncated_count", 0) > 0
+                    or bbl_meta.get("broken_csv_continuation_count", 0) > 0
+                ):
+                    broken_note = (
+                        f" (termasuk **{bbl_meta['broken_csv_truncated_count']}** baris terpotong dan "
+                        f"**{bbl_meta['broken_csv_continuation_count']}** baris lanjutan tergeser akibat baris baru/newline CSV di kolom teks)"
+                    )
                 st.warning(
                     f"PERINGATAN DATA BBL: Ditemukan **{bbl_meta['missing_entry_count']:,}** baris dari "
-                    f"**{bbl_meta['total_rows']:,}** baris yang **tidak memiliki Tanggal Entry (kosong)** pada file sumber BBL.xlsx. "
+                    f"**{bbl_meta['total_rows']:,}** baris yang **tidak memiliki Tanggal Entry (kosong)** pada file sumber BBL{broken_note}. "
                     f"Baris tersebut diklasifikasikan ke kategori **Tidak Diketahui** (tidak diisi/dikarang) dan tetap dihitung dalam Total Data sebagai denominator."
                 )
 
             if bbl_meta["pattern_validated"]:
                 status_swap = "DITERAPKAN" if bbl_meta["applied_swap"] else "TIDAK DITERAPKAN (toggle nonaktif)"
+                extra_cols_fixed = []
+                if bbl_meta.get("applied_app_swap"):
+                    extra_cols_fixed.append(f"`Tanggal Approval` ({bbl_meta.get('app_dt_count', 0)} sel)")
+                if bbl_meta.get("applied_lahir_swap"):
+                    extra_cols_fixed.append(f"`Tanggal Lahir Bayi` ({bbl_meta.get('lahir_dt_count', 0)} sel)")
+                extra_txt = (
+                    " Turut dinormalisasi: " + " dan ".join(extra_cols_fixed) + "."
+                    if extra_cols_fixed
+                    else ""
+                )
+                wk_txt = (
+                    f" Kecocokan `Weekday of Tanggal Entry` meningkat dari {bbl_meta['weekday_before']:,} menjadi {bbl_meta['weekday_after']:,} dari {bbl_meta['weekday_total']:,} baris."
+                    if bbl_meta.get("weekday_total", 0) > 0
+                    else ""
+                )
                 st.info(
-                    f"Validasi pola tanggal BBL ({status_swap}): Dari {bbl_meta['non_null_entry_count']} baris Tanggal Entry non-kosong, "
-                    f"{bbl_meta['swap_candidate_count']} baris ({bbl_meta['swap_ratio']*100:.1f}%) memiliki pola `day == {int(month)}` "
-                    f"dengan {bbl_meta['distinct_swapped_days']} nilai bulan berbeda (1–12), dan koreksi menurunkan selisih negatif sebelum lahir dari "
-                    f"{bbl_meta['neg_before']} menjadi {bbl_meta['neg_after']} baris."
+                    f"Validasi pola tanggal BBL ({status_swap}): Pada sel `datetime` Excel non-identik (`{bbl_meta.get('dt_swappable_count', bbl_meta['swap_candidate_count']):,}` sel), "
+                    f"**{bbl_meta['swap_candidate_count']:,}** sel ({bbl_meta.get('swap_dt_ratio', 0.0)*100:.1f}%, atau {bbl_meta['swap_ratio']*100:.1f}% dari seluruh {bbl_meta['non_null_entry_count']:,} baris bertanggal) "
+                    f"memiliki pola `day == {int(month)}` dengan {bbl_meta['distinct_swapped_days']} nilai bulan berbeda (1–12).{extra_txt}{wk_txt} "
+                    f"Selisih negatif sebelum lahir turun dari {bbl_meta['neg_before']:,} menjadi {bbl_meta['neg_after']:,} baris."
                 )
             elif bbl_meta["non_null_entry_count"] > 0:
                 st.info(
-                    f"Tanggal Entry BBL non-kosong ({bbl_meta['non_null_entry_count']} baris) dibaca apa adanya karena tidak ditemukan bukti pola MM/DD↔DD/MM tertukar."
+                    f"Tanggal Entry BBL non-kosong ({bbl_meta['non_null_entry_count']:,} baris) dibaca apa adanya karena tidak ditemukan bukti pola MM/DD↔DD/MM tertukar."
+                )
+
+            if bbl_df is not None and len(bbl_df) > 0:
+                st.download_button(
+                    "Download Excel BBL Bersih (.xlsx)",
+                    data=build_clean_bbl_excel(bbl_df, sheet_name=f"BBL_{int(year)}_{int(month):02d}"),
+                    file_name=f"BBL_Bersih_{int(year)}_{int(month):02d}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
 
         if not has_main and has_bbl:
@@ -1755,7 +1959,7 @@ if has_main or has_bbl:
                     sel_u = st.selectbox("Pilih Kode User Entry", options=faskes_opts, key="bbl_only_unk_sel")
                     sub_u = unk_rows[unk_rows["User Entry Norm"] == sel_u]
                     cols_u = [c for c in ["User Entry", "Nama Rs Entry", "Notiket", "Nama", "Tanggal Lahir Bayi", "Tanggal Entry", "Status Deskripsi"] if c in sub_u.columns]
-                    st.dataframe(sub_u[cols_u].fillna("Kosong"), width="stretch", hide_index=True)
+                    st.dataframe(_fmt_missing_preview(sub_u, cols_u), width="stretch", hide_index=True)
         else:
             raw_main = st.session_state["_raw_main"]
             main_sheet = st.session_state["_main_sheet"]
@@ -2085,7 +2289,7 @@ if has_main or has_bbl:
                                     ]
                                     show_cols = [c for c in ["Notiket", "Nama", "Tanggal Lahir Bayi", "Tanggal Entry", "Status Deskripsi"] if c in miss_rows.columns]
                                     st.dataframe(
-                                        miss_rows[show_cols].fillna("Kosong"),
+                                        _fmt_missing_preview(miss_rows, show_cols),
                                         width="stretch",
                                         hide_index=True,
                                     )
