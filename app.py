@@ -955,6 +955,16 @@ def make_narratives(d, month_name, year, bbl_meta=None, include_bbl_unknown_col_
     total_fkrtl = len(d)
     dim = days_in_month(year, month_from_name(month_name))
 
+    def _join_id(items):
+        items = [str(x).strip() for x in items if str(x).strip()]
+        if not items:
+            return ""
+        if len(items) == 1:
+            return items[0]
+        if len(items) == 2:
+            return f"{items[0]} dan {items[1]}"
+        return ", ".join(items[:-1]) + f", dan {items[-1]}"
+
     # 1. SIPP (2 paragraf)
     sipp_valid = d[d["Capaian SIPP"].notna()]
     sipp_under = sipp_valid[sipp_valid["Capaian SIPP"] < 100]
@@ -1055,32 +1065,54 @@ def make_narratives(d, month_name, year, bbl_meta=None, include_bbl_unknown_col_
         f"FKRTL diharapkan terus mempertahankan kualitas pelayanan, menindaklanjuti masukan peserta, serta melakukan evaluasi secara berkala guna meningkatkan kepuasan peserta JKN."
     )
 
-    # 4. Update TT (2 paragraf)
+    # 4. Update TT (2 paragraf ringkas dan berbobot)
     tt_num = d[d["Capaian TT"].notna()]
     tt_ok = tt_num[tt_num["Capaian TT"].map(lambda v: round_half_up(v, 0) >= 90)]
-    tt_under = tt_num[tt_num["Capaian TT"].map(lambda v: round_half_up(v, 0) < 90)]
+    tt_under = tt_num[tt_num["Capaian TT"].map(lambda v: round_half_up(v, 0) < 90)].sort_values(["Capaian TT", "No"])
     tt_non_ranap = d[d["TT Target Disp"] == "Non Ranap"]
     tt_na = d[(d["Capaian TT"].isna()) & (d["TT Target Disp"] != "Non Ranap")]
-    tt_under_txt = (
-        ", ".join(
-            f'{r["Nama FKRTL"]} ({r["TT Realisasi Disp"]} dari {dim} hari, {fmt_pct_id(r["Capaian TT"], 0)})'
+
+    if len(tt_under) == 0:
+        tt_stat_txt = f"seluruh {len(tt_ok)} FKRTL telah mencapai target minimal 90%."
+    elif len(tt_under) <= 6:
+        under_list = _join_id([
+            f'{r["Nama FKRTL"]} ({r["TT Realisasi Disp"]}/{dim} hari, {fmt_pct_id(r["Capaian TT"], 0)})'
             for _, r in tt_under.iterrows()
+        ])
+        tt_stat_txt = (
+            f"sebanyak {len(tt_ok)} FKRTL telah mencapai target 90%, sedangkan {len(tt_under)} FKRTL belum mencapai target, yaitu {under_list}."
         )
-        if len(tt_under)
-        else "tidak ada"
-    )
+    else:
+        tt_focus = tt_under.head(5)
+        focus_list = _join_id([
+            f'{r["Nama FKRTL"]} ({r["TT Realisasi Disp"]}/{dim} hari, {fmt_pct_id(r["Capaian TT"], 0)})'
+            for _, r in tt_focus.iterrows()
+        ])
+        max_under_days = tt_under["TT Realisasi Disp"].iloc[-1]
+        max_under_pct = tt_under["TT Capaian Disp"].iloc[-1]
+        if len(tt_ok) == 0:
+            tt_stat_txt = (
+                f"belum terdapat FKRTL yang mencapai target 90% (capaian tertinggi {max_under_days}/{dim} hari atau {max_under_pct}), "
+                f"dengan perhatian khusus pada capaian terendah yaitu {focus_list}."
+            )
+        else:
+            tt_stat_txt = (
+                f"sebanyak {len(tt_ok)} FKRTL telah mencapai target 90%, sedangkan {len(tt_under)} FKRTL belum memenuhi target "
+                f"dengan perhatian utama pada capaian terendah yaitu {focus_list}."
+            )
+
     tt_extra_parts = []
     if len(tt_na):
-        tt_extra_parts.append(f"data tidak tersedia/N/A pada {', '.join(tt_na['Nama FKRTL'])}")
+        tt_extra_parts.append(f"data tidak tersedia/N/A pada {_join_id(tt_na['Nama FKRTL'])}")
     if len(tt_non_ranap):
-        tt_extra_parts.append(f"status Non Ranap pada {', '.join(tt_non_ranap['Nama FKRTL'])}")
-    tt_extra_txt = (" Sementara itu, terdapat " + " serta ".join(tt_extra_parts) + ".") if tt_extra_parts else ""
+        tt_extra_parts.append(f"status Non Ranap pada {_join_id(tt_non_ranap['Nama FKRTL'])}")
+    tt_extra_txt = (" Selain itu, tercatat " + " serta ".join(tt_extra_parts) + ".") if tt_extra_parts else ""
+
     n[4] = (
-        f"Berdasarkan Tabel 4 hasil monitoring pembaruan (update) display ketersediaan tempat tidur bulan {month_name} {year} dengan target capaian sebesar 90%, "
-        f"terdapat {len(tt_num)} FKRTL yang memiliki data realisasi numerik (perhitungan realisasi dibagi {dim} hari dikalikan 100% dengan pembulatan ke bilangan bulat). "
-        f"Sebanyak {len(tt_ok)} FKRTL telah mencapai target 90%, sedangkan {len(tt_under)} FKRTL belum mencapai target, yaitu {tt_under_txt}.{tt_extra_txt}\n\n"
-        f"FKRTL yang belum mencapai target diharapkan meningkatkan konsistensi pembaruan informasi ketersediaan tempat tidur secara rutin dan tepat waktu. "
-        f"FKRTL lainnya diharapkan tetap mempertahankan pembaruan data secara konsisten agar informasi yang ditampilkan selalu akurat dan terkini sehingga dapat membantu peserta JKN maupun pihak terkait dalam memperoleh informasi ketersediaan tempat tidur."
+        f"Berdasarkan Tabel 4 monitoring pembaruan (update) display ketersediaan tempat tidur bulan {month_name} {year} "
+        f"(target 90% dengan pembagi {dim} hari), dari {len(tt_num)} FKRTL berdata numerik {tt_stat_txt}{tt_extra_txt}\n\n"
+        f"FKRTL dengan capaian rendah maupun berstatus N/A diharapkan segera mengevaluasi kendala teknis pembaruan serta memastikan update display tempat tidur dilakukan rutin setiap hari. "
+        f"Konsistensi pembaruan data sangat diperlukan agar informasi ketersediaan tempat tidur yang diakses peserta JKN dan jejaring rujukan selalu akurat serta terkini."
     )
 
     # 5. Jadwal Operasi (2 paragraf)
@@ -1117,16 +1149,6 @@ def make_narratives(d, month_name, year, bbl_meta=None, include_bbl_unknown_col_
     )
 
     # 7. BBL (2 paragraf ringkas)
-    def _join_id(items):
-        items = [str(x).strip() for x in items if str(x).strip()]
-        if not items:
-            return ""
-        if len(items) == 1:
-            return items[0]
-        if len(items) == 2:
-            return f"{items[0]} dan {items[1]}"
-        return ", ".join(items[:-1]) + f", dan {items[-1]}"
-
     bbl_non = d[d["BBL Non Persalinan"] == True]
     bbl_persalinan = d[d["BBL Non Persalinan"] == False]
     bbl_zero = bbl_persalinan[(bbl_persalinan["BBL Total"] == 0) & (bbl_persalinan["Kode PPK"] != "0169R021")]
