@@ -432,6 +432,23 @@ def read_bbl(upload, year, month, normalize_swapped_dates=True):
     df["Nama Rs Normal"] = (
         df["Nama Rs Entry"].fillna("").astype(str).str.strip().str.upper()
     )
+    # Jika User Entry kosong pada file sumber, petakan memakai Nama Rs Entry yang unik (tanpa prefix 18 karakter)
+    non_empty_ue = df[(df["User Entry Norm"] != "") & (df["Nama Rs Normal"] != "")].copy()
+    non_empty_ue["_rs_key"] = non_empty_ue["Nama Rs Normal"].str.replace(r"\s+", " ", regex=True)
+    rs_to_code = {
+        k: v[0]
+        for k, v in non_empty_ue.groupby("_rs_key")["User Entry Norm"].unique().items()
+        if len(v) == 1
+    }
+    for code_m, official_m in FKRTL_NAME_BY_CODE.items():
+        norm_m = re.sub(r"[^A-Z0-9]+", " ", official_m.upper()).strip()
+        rs_to_code.setdefault(norm_m, code_m)
+    empty_ue_mask = (df["User Entry Norm"] == "") & (df["Nama Rs Normal"] != "")
+    if empty_ue_mask.any():
+        raw_keys = df.loc[empty_ue_mask, "Nama Rs Normal"].str.replace(r"\s+", " ", regex=True)
+        punct_keys = df.loc[empty_ue_mask, "Nama Rs Normal"].str.replace(r"[^A-Z0-9]+", " ", regex=True).str.strip()
+        mapped_ue = raw_keys.map(rs_to_code).fillna(punct_keys.map(rs_to_code)).fillna("")
+        df.loc[empty_ue_mask, "User Entry Norm"] = mapped_ue
 
     raw_entry_parsed, entry_dt_mask = _parse_date_series(df["Tanggal Entry"], prefer_dayfirst=True)
     raw_lahir_parsed, lahir_dt_mask = _parse_date_series(df["Tanggal Lahir Bayi"], prefer_dayfirst=False)
@@ -552,6 +569,8 @@ def read_bbl(upload, year, month, normalize_swapped_dates=True):
     ).dt.days
 
     def classify(row):
+        if has_approval_col and pd.isna(row["Tanggal Approval"]):
+            return "Tidak diketahui"
         d = row["Selisih Hari"]
         if pd.isna(d):
             return "Tidak diketahui"
