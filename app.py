@@ -32,6 +32,47 @@ WORD_OCT_2026_CODES = {
 # FKRTL Non-Operatif berdasarkan dokumen Word Oktober 2026
 NON_OPERATIF_CODES = {"0168S001", "0168S003", "1107R004", "0168S002"}
 
+# FKRTL Non-Persalinan acuan Tabel 7 (Gambar No 3)
+NON_PERSALINAN_CODES = {"0168S003", "1107R004"}
+
+# Urutan resmi 33 FKRTL sesuai Tabel Word / Capaian (No 1-33)
+FKRTL_MASTER_ORDER = [
+    ("1107R001", "RSUD Kardinah, Tegal"),
+    ("0169R010", "RSU Allam Medica"),
+    ("0169R016", "RS Harapan Sehat Jatibarang"),
+    ("1109R004", "RS Dedy Jaya"),
+    ("0168R008", "RS Harapan Sehat Slawi"),
+    ("1108R001", "RSUD DR. Soeselo Kab. Tegal"),
+    ("0169R011", "RSU Islami Mutiara Bunda"),
+    ("0169R020", "RSU Bhakti Asih Brebes"),
+    ("1109R002", "RSU Siti Asiyah"),
+    ("1108R003", "Rumkit Tk IV 04.07.01 Tegal"),
+    ("1109R001", "RSUD Brebes Kab. Brebes"),
+    ("0169R008", "RSU Muhammadiyah Siti Aminah"),
+    ("0168R009", "RS Hawari Essa"),
+    ("1108R008", "RSIA Pala Raya"),
+    ("0175R008", "RSIA Kasih Ibu Kota Tegal"),
+    ("1107R002", "RSI Harapan Anda, Tegal"),
+    ("0169R007", "RSUD Bumiayu"),
+    ("0169R003", "RSU Dera As-Syifa"),
+    ("0169R009", "RS Amanah Mahmudah"),
+    ("0168R005", "RSU Adella Slawi"),
+    ("1108R007", "RSI PKU Muhammadiyah Tegal"),
+    ("0168R010", "RSU Mitra Siaga Tarub"),
+    ("0169R017", "RSUD IR Soekarno"),
+    ("0169R018", "RS Harapan Sehat Bumiayu"),
+    ("0169R019", "RSIA Nuzula"),
+    ("0168S001", "Klinik Utama An Nisaa"),
+    ("1108R004", "RS Mitra Siaga, Tegal"),
+    ("0168R002", "RSUD Suradadi"),
+    ("0169R012", "RSIA Permata Insani"),
+    ("0168S003", "Klinik Muhammadiyah Jatinegara"),
+    ("1107R004", "Klinik Paru Masyarakat Kota Tegal"),
+    ("0168S002", "Klinik Gumayun"),
+    ("0169R021", "RS Prima Insan Mulia"),
+]
+FKRTL_NAME_BY_CODE = dict(FKRTL_MASTER_ORDER)
+
 # Daftar 7 FKRTL perbedaan realisasi SIPP antara Excel Capaian (update 30/10/2026) dan Word Oktober 2026
 AUDIT_SIPP_WORD_DIFFS = [
     {"Kode PPK": "0169R011", "Nama FKRTL": "RSU Islami Mutiara Bunda", "Realisasi Word": 46, "Capaian Word": "92%"},
@@ -297,6 +338,71 @@ def _swap_month_day_mask(ts_series, candidate_mask):
     return out
 
 
+def _recover_shifted_bbl_rows(headers, data_rows):
+    """Pulihkan baris BBL lanjutan yang bergeser ke kiri akibat karakter newline CSV pada teks status."""
+    if "Zero" not in headers or "Modifiedby" not in headers:
+        return data_rows, 0, 0
+
+    user_idx = headers.index("User Entry")
+    ent_idx = headers.index("Tanggal Entry")
+    lhr_idx = headers.index("Tanggal Lahir Bayi")
+    zero_idx = headers.index("Zero")
+    mod_idx = headers.index("Modifiedby")
+    rs_idx = headers.index("Nama Rs Entry")
+
+    code_re = re.compile(r"^(?:\d{4}[A-Z]\d{3}|\d{8})$")
+    recovered = []
+    recovered_count = 0
+    dropped_shells = 0
+    ncols = len(headers)
+
+    for raw_r in data_rows:
+        r = list(raw_r) + [None] * max(0, ncols - len(raw_r))
+        if r[user_idx] is not None or r[ent_idx] is not None:
+            recovered.append(r[:ncols])
+            continue
+
+        matched_shift = None
+        for shift in range(1, mod_idx + 1):
+            ui = user_idx - shift
+            zi = zero_idx - shift
+            ei = ent_idx - shift
+            li = lhr_idx - shift
+            if ui >= 0 and zi < len(r) and r[ui] is not None and r[zi] == 0:
+                uval = str(r[ui]).strip().upper()
+                if code_re.match(uval) and (r[ei] is not None or r[li] is not None):
+                    matched_shift = shift
+                    break
+
+        if matched_shift is not None:
+            fixed = [None] * ncols
+            for tgt_c in range(mod_idx, ncols):
+                src_c = tgt_c - matched_shift
+                if 0 <= src_c < len(r):
+                    fixed[tgt_c] = r[src_c]
+            # Pasangkan kolom kiri dari baris terpotong tepat sebelumnya bila belum terpakai
+            if recovered and recovered[-1][user_idx] is None and recovered[-1][ent_idx] is None:
+                shell = recovered.pop()
+                dropped_shells += 1
+                for lc in range(0, mod_idx):
+                    fixed[lc] = shell[lc]
+            elif fixed[rs_idx] is None and fixed[user_idx] is not None:
+                u_key = str(fixed[user_idx]).strip().upper()
+                if u_key in FKRTL_NAME_BY_CODE:
+                    fixed[rs_idx] = FKRTL_NAME_BY_CODE[u_key]
+            recovered.append(fixed)
+            recovered_count += 1
+            continue
+
+        if all(v is None for v in r):
+            dropped_shells += 1
+            continue
+
+        recovered.append(r[:ncols])
+
+    return recovered, recovered_count, dropped_shells
+
+
 def read_bbl(upload, year, month, normalize_swapped_dates=True):
     """Baca Excel BBL menggunakan openpyxl agar nilai mentah, tipe sel Excel, dan tanggal tertukar terdeteksi akurat."""
     if hasattr(upload, "seek"):
@@ -315,8 +421,9 @@ def read_bbl(upload, year, month, normalize_swapped_dates=True):
     if missing:
         raise ValueError("Kolom BBL tidak ditemukan: " + ", ".join(missing))
 
-    data_rows = list(rows_iter)
+    raw_data_rows = list(rows_iter)
     wb.close()
+    data_rows, recovered_csv_rows, dropped_shell_rows = _recover_shifted_bbl_rows(headers, raw_data_rows)
     df = pd.DataFrame(data_rows, columns=headers)
 
     df["User Entry Norm"] = (
@@ -388,7 +495,7 @@ def read_bbl(upload, year, month, normalize_swapped_dates=True):
     effective_swapped_lahir = swapped_lahir_candidate if apply_lahir_swap_when_valid else raw_lahir_parsed
     neg_after = neg_both if apply_lahir_swap_when_valid else neg_entry_only
 
-    # Corroboration opsional dari kolom "Weekday of Tanggal Entry" jika tersedia di ekspor penuh
+    # Corroboration opsional dari kolom "Weekday of Tanggal Entry" atau "Day of Tanggal Entry"
     weekday_total = 0
     weekday_before = 0
     weekday_after = 0
@@ -400,6 +507,13 @@ def read_bbl(upload, year, month, normalize_swapped_dates=True):
         if weekday_total > 0:
             weekday_before = int((raw_entry_parsed.loc[wk_valid_mask].dt.day_name() == wk_series.loc[wk_valid_mask]).sum())
             weekday_after = int((swapped_entry.loc[wk_valid_mask].dt.day_name() == wk_series.loc[wk_valid_mask]).sum())
+    elif "Day of Tanggal Entry" in df.columns:
+        day_col = pd.to_numeric(df["Day of Tanggal Entry"], errors="coerce")
+        day_valid_mask = non_null_mask & day_col.notna()
+        weekday_total = int(day_valid_mask.sum())
+        if weekday_total > 0:
+            weekday_before = int((raw_entry_parsed.loc[day_valid_mask].dt.day == day_col.loc[day_valid_mask]).sum())
+            weekday_after = int((swapped_entry.loc[day_valid_mask].dt.day == day_col.loc[day_valid_mask]).sum())
 
     # Deteksi baris CSV terpecah akibat newline pada teks status/keterangan
     broken_csv_continuation_count = 0
@@ -477,6 +591,8 @@ def read_bbl(upload, year, month, normalize_swapped_dates=True):
         "app_dt_count": int((app_dt_mask & (raw_app_parsed.dt.month <= 12) & (raw_app_parsed.dt.day <= 12) & (raw_app_parsed.dt.month != raw_app_parsed.dt.day)).sum()),
         "broken_csv_continuation_count": broken_csv_continuation_count,
         "broken_csv_truncated_count": broken_csv_truncated_count,
+        "recovered_csv_rows": recovered_csv_rows,
+        "dropped_shell_rows": dropped_shell_rows,
         "pattern_validated": pattern_validated,
         "applied_swap": applied_swap,
     }
@@ -532,7 +648,7 @@ def build_clean_bbl_excel(bbl_df, sheet_name="BBL_Bersih"):
 
 
 def summarize_bbl_rows(matched_df):
-    """Hitung rekap kategori waktu, Tidak Diketahui, % Tepat, % Risiko, Total Skor, dan Rata-rata Skor."""
+    """Hitung rekap kategori waktu, Error/Tgl Kosong, % Tepat, % Risiko, Total Skor, dan Rata-rata Skor."""
     counts = matched_df["Kategori"].value_counts() if matched_df is not None and not matched_df.empty else pd.Series(dtype=int)
     total = int(len(matched_df)) if matched_df is not None else 0
     tepat = int(counts.get("Tepat hari lahir", 0))
@@ -542,6 +658,7 @@ def summarize_bbl_rows(matched_df):
     terllebih = int(counts.get("Terlambat >28 hari", 0))
     err = int(counts.get("Error sebelum lahir", 0))
     unk = int(counts.get("Tidak diketahui", 0))
+    err_total = err + unk
     valid_cnt = total - unk
     total_skor = (
         tepat * BBL_SCORE_WEIGHTS["Tepat hari lahir"]
@@ -552,7 +669,7 @@ def summarize_bbl_rows(matched_df):
         + err * BBL_SCORE_WEIGHTS["Error sebelum lahir"]
     )
     pct_tepat = (tepat / total * 100.0) if total > 0 else 0.0
-    pct_risiko = ((terl28 + terllebih + err) / total * 100.0) if total > 0 else 0.0
+    pct_risiko = ((terl28 + terllebih + err_total) / total * 100.0) if total > 0 else 0.0
     avg_skor = (total_skor / total) if total > 0 else 0.0
     return {
         "total": total,
@@ -563,6 +680,7 @@ def summarize_bbl_rows(matched_df):
         "terllebih": terllebih,
         "err": err,
         "unk": unk,
+        "err_total": err_total,
         "valid_cnt": valid_cnt,
         "pct_tepat": pct_tepat,
         "pct_risiko": pct_risiko,
@@ -571,35 +689,74 @@ def summarize_bbl_rows(matched_df):
     }
 
 
-def build_bbl_only_summary(bbl_df):
+def _format_bbl_summary_row(idx, code, rs_name, s):
+    return {
+        "No": idx,
+        "Kode User Entry": code if code else "-",
+        "Nama RS / Faskes Entry": rs_name,
+        "Total Data": s["total"],
+        "Tepat Hari Lahir": s["tepat"],
+        "Terlambat ≤3 Hari": s["terl3"],
+        "Terlambat >3–7 Hari": s["terl7"],
+        "Terlambat >7–28 Hari": s["terl28"],
+        "Terlambat >28 Hari": s["terllebih"],
+        "Error/Tgl Kosong": s["err_total"],
+        "Cek Jumlah Rincian": s["tepat"] + s["terl3"] + s["terl7"] + s["terl28"] + s["terllebih"] + s["err_total"],
+        "% Tepat": fmt_pct_id(s["pct_tepat"], 2),
+        "% Risiko (>7 hari + error)": fmt_pct_id(s["pct_risiko"], 2),
+        "Total Skor": str(int(s["total_skor"])),
+        "Rata-rata Skor": fmt_dec_id(s["avg_skor"], 2),
+    }
+
+
+def build_bbl_only_summary(bbl_df, sort_mode="fkrtl_33"):
     """Bangun tabel rekapitulasi lengkap saat hanya file BBL yang diproses."""
     if bbl_df is None or len(bbl_df) == 0:
         return pd.DataFrame()
+
+    groups = {code: grp for code, grp in bbl_df.groupby("User Entry Norm", sort=False)}
+    master_codes = {c for c, _ in FKRTL_MASTER_ORDER}
+
+    if sort_mode in ("fkrtl_33", "fkrtl_33_plus_other"):
+        rows = []
+        for idx, (code, official_name) in enumerate(FKRTL_MASTER_ORDER, start=1):
+            grp = groups.get(code)
+            s = summarize_bbl_rows(grp)
+            disp_name = (
+                f"{official_name} (Non Persalinan)"
+                if code in NON_PERSALINAN_CODES and s["total"] == 0
+                else official_name
+            )
+            rows.append(_format_bbl_summary_row(idx, code, disp_name, s))
+
+        if sort_mode == "fkrtl_33_plus_other":
+            other_rows = []
+            for code, grp in groups.items():
+                if code in master_codes:
+                    continue
+                names = [n for n in grp["Nama Rs Entry"].dropna().astype(str).str.strip().unique() if n]
+                rs_name = names[0] if names else "-"
+                s = summarize_bbl_rows(grp)
+                other_rows.append(_format_bbl_summary_row(0, code, rs_name, s))
+            other_rows.sort(key=lambda r: r["Total Data"], reverse=True)
+            for offset, r in enumerate(other_rows, start=len(rows) + 1):
+                r["No"] = offset
+                rows.append(r)
+        return pd.DataFrame(rows)
+
+    # Urutkan Total Data terbanyak dengan penomoran No rapi 1..N
     rows = []
-    grouped = bbl_df.groupby("User Entry Norm", sort=False)
-    for idx, (code, grp) in enumerate(grouped, start=1):
-        names = [n for n in grp["Nama Rs Entry"].dropna().astype(str).str.strip().unique() if n]
-        rs_name = names[0] if names else "-"
+    for code, grp in groups.items():
+        if code in FKRTL_NAME_BY_CODE:
+            rs_name = FKRTL_NAME_BY_CODE[code]
+        else:
+            names = [n for n in grp["Nama Rs Entry"].dropna().astype(str).str.strip().unique() if n]
+            rs_name = names[0] if names else "-"
         s = summarize_bbl_rows(grp)
-        rows.append({
-            "No": idx,
-            "Kode User Entry": code if code else "-",
-            "Nama RS / Faskes Entry": rs_name,
-            "Total Data": s["total"],
-            "Tepat Hari Lahir": s["tepat"],
-            "Terlambat ≤3 Hari": s["terl3"],
-            "Terlambat >3–7 Hari": s["terl7"],
-            "Terlambat >7–28 Hari": s["terl28"],
-            "Terlambat >28 Hari": s["terllebih"],
-            "Error (Entry sebelum lahir)": s["err"],
-            "Tidak Diketahui": s["unk"],
-            "Cek Jumlah Rincian": s["valid_cnt"] + s["unk"],
-            "% Tepat": fmt_pct_id(s["pct_tepat"], 2),
-            "% Risiko (>7 hari + error)": fmt_pct_id(s["pct_risiko"], 2),
-            "Total Skor": str(int(s["total_skor"])),
-            "Rata-rata Skor": fmt_dec_id(s["avg_skor"], 2),
-        })
-    return pd.DataFrame(rows).sort_values("Total Data", ascending=False).reset_index(drop=True)
+        rows.append(_format_bbl_summary_row(0, code, rs_name, s))
+    out_df = pd.DataFrame(rows).sort_values("Total Data", ascending=False).reset_index(drop=True)
+    out_df["No"] = np.arange(1, len(out_df) + 1)
+    return out_df
 
 
 # ------------------ Indicator Computations ------------------
@@ -689,7 +846,7 @@ def compute_indicators(base_df, bbl_df, year, month, include_extra=True, bbl_ove
     bbl_cols = [
         "BBL Non Persalinan", "BBL Total", "BBL Tepat", "BBL ≤3 Hari",
         "BBL >3–7 Hari", "BBL >7–28 Hari", "BBL >28 Hari", "BBL Error",
-        "BBL Tidak Diketahui", "BBL Valid Tanggal", "BBL % Tepat",
+        "BBL Error Sebelum", "BBL Tidak Diketahui", "BBL Valid Tanggal", "BBL % Tepat",
         "BBL % Risiko", "BBL Total Skor", "BBL Rata-rata Skor",
     ]
     bbl_overrides = bbl_overrides or {}
@@ -698,7 +855,7 @@ def compute_indicators(base_df, bbl_df, year, month, include_extra=True, bbl_ove
         status_excel = parse_raw_cell(row["BBL Status Excel"])
         is_non_persalinan = status_excel.lower() == "non persalinan"
         if is_non_persalinan:
-            records.append([True, 0, 0, 0, 0, 0, 0, 0, 0, 0, np.nan, np.nan, 0, np.nan])
+            records.append([True, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, np.nan, np.nan, 0, np.nan])
             continue
 
         code = str(row["Kode PPK"]).strip().upper()
@@ -711,6 +868,7 @@ def compute_indicators(base_df, bbl_df, year, month, include_extra=True, bbl_ove
             terllebih = int(ov["terllebih"])
             err = int(ov["err"])
             unk = int(ov.get("unk", 0))
+            err_total = err + unk
             valid_cnt = tepat + terl3 + terl7 + terl28 + terllebih + err
             total = valid_cnt + unk
             total_skor = (
@@ -722,11 +880,11 @@ def compute_indicators(base_df, bbl_df, year, month, include_extra=True, bbl_ove
                 + err * BBL_SCORE_WEIGHTS["Error sebelum lahir"]
             )
             pct_tepat = (tepat / total * 100.0) if total > 0 else 0.0
-            pct_risiko = ((terl28 + terllebih + err) / total * 100.0) if total > 0 else 0.0
+            pct_risiko = ((terl28 + terllebih + err_total) / total * 100.0) if total > 0 else 0.0
             avg_skor = (total_skor / total) if total > 0 else 0.0
             records.append([
-                False, total, tepat, terl3, terl7, terl28, terllebih, err,
-                unk, valid_cnt, pct_tepat, pct_risiko, total_skor, avg_skor,
+                False, total, tepat, terl3, terl7, terl28, terllebih, err_total,
+                err, unk, valid_cnt, pct_tepat, pct_risiko, total_skor, avg_skor,
             ])
             continue
 
@@ -738,7 +896,7 @@ def compute_indicators(base_df, bbl_df, year, month, include_extra=True, bbl_ove
         s = summarize_bbl_rows(matched)
         records.append([
             False, s["total"], s["tepat"], s["terl3"], s["terl7"], s["terl28"],
-            s["terllebih"], s["err"], s["unk"], s["valid_cnt"], s["pct_tepat"],
+            s["terllebih"], s["err_total"], s["err"], s["unk"], s["valid_cnt"], s["pct_tepat"],
             s["pct_risiko"], s["total_skor"], s["avg_skor"],
         ])
 
@@ -773,7 +931,7 @@ def compute_indicators(base_df, bbl_df, year, month, include_extra=True, bbl_ove
 
 
 # ------------------ Narratives ------------------
-def make_narratives(d, month_name, year, bbl_meta=None, include_bbl_unknown_col_word=True):
+def make_narratives(d, month_name, year, bbl_meta=None, include_bbl_unknown_col_word=False):
     n = {}
     total_fkrtl = len(d)
     dim = days_in_month(year, month_from_name(month_name))
@@ -939,54 +1097,72 @@ def make_narratives(d, month_name, year, bbl_meta=None, include_bbl_unknown_col_
         f"Skor 5 merupakan nilai tertinggi dalam kriteria penilaian, yaitu tersedianya empat media informasi serta display informasi elektronik."
     )
 
-    # 7. BBL (3 paragraf)
+    # 7. BBL (2 paragraf ringkas)
+    def _join_id(items):
+        items = [str(x).strip() for x in items if str(x).strip()]
+        if not items:
+            return ""
+        if len(items) == 1:
+            return items[0]
+        if len(items) == 2:
+            return f"{items[0]} dan {items[1]}"
+        return ", ".join(items[:-1]) + f", dan {items[-1]}"
+
     bbl_non = d[d["BBL Non Persalinan"] == True]
     bbl_persalinan = d[d["BBL Non Persalinan"] == False]
-    bbl_zero = bbl_persalinan[bbl_persalinan["BBL Total"] == 0]
-    bbl_nonzero = bbl_persalinan[bbl_persalinan["BBL Total"] > 0].sort_values("BBL % Risiko", ascending=False)
-    top_risk = bbl_nonzero.head(3)
-    top_risk_txt = (
-        ", ".join(
-            f'{r["Nama FKRTL"]} sebesar {fmt_pct_id(r["BBL % Risiko"], 2)}'
-            for _, r in top_risk.iterrows()
+    bbl_zero = bbl_persalinan[(bbl_persalinan["BBL Total"] == 0) & (bbl_persalinan["Kode PPK"] != "0169R021")]
+    prima_rows = bbl_persalinan[bbl_persalinan["Kode PPK"] == "0169R021"]
+
+    p7_sentences = []
+    if len(bbl_zero):
+        p7_sentences.append(
+            f"Berdasarkan Tabel 7 mengenai Pemanfaatan Fitur Pendaftaran Bayi Baru Lahir pada Aplikasi SIPP, "
+            f"pada periode {month_name} {year} masih terdapat FKRTL yang belum menunjukkan adanya data entry Bayi Baru Lahir, yaitu {_join_id(bbl_zero['Nama FKRTL'])}."
         )
-        if len(top_risk)
-        else "tidak ada"
-    )
-    zero_txt = ", ".join(bbl_zero["Nama FKRTL"]) if len(bbl_zero) else "tidak ada"
-    non_txt = ", ".join(bbl_non["Nama FKRTL"]) if len(bbl_non) else "tidak ada"
-    total_unknown_fkrtl = int(bbl_persalinan["BBL Tidak Diketahui"].sum())
-    total_valid_bbl = int(bbl_persalinan["BBL Valid Tanggal"].sum())
-    total_all_bbl = int(bbl_persalinan["BBL Total"].sum())
-    if total_unknown_fkrtl > 0:
-        if include_bbl_unknown_col_word:
-            unknown_note = (
-                f" Dari keseluruhan {fmt_int_id(total_all_bbl)} Total Data pada FKRTL persalinan, sebanyak {fmt_int_id(total_valid_bbl)} entri memiliki tanggal entry valid "
-                f"dan {fmt_int_id(total_unknown_fkrtl)} entri tercatat pada kolom Tidak Diketahui (Tgl Kosong) akibat Tanggal Entry kosong pada file BBL sumber, "
-                f"sehingga penjumlahan kolom Tepat Hari Lahir hingga Error bersama kolom Tidak Diketahui (Tgl Kosong) sama dengan Total Data. "
-                f"Seluruh nilai persentase (% Tepat, % Risiko) dan Rata-rata Skor dihitung menggunakan Total Data sebagai pembagi."
+    else:
+        p7_sentences.append(
+            f"Berdasarkan Tabel 7 mengenai Pemanfaatan Fitur Pendaftaran Bayi Baru Lahir pada Aplikasi SIPP, "
+            f"pada periode {month_name} {year} seluruh FKRTL persalinan telah menunjukkan adanya data entry Bayi Baru Lahir."
+        )
+
+    if len(prima_rows):
+        pr = prima_rows.iloc[0]
+        p_tot = int(pr["BBL Total"])
+        p_err = int(pr["BBL Error"])
+        p_unk = int(pr["BBL Tidak Diketahui"]) if "BBL Tidak Diketahui" in pr else p_err
+        if p_tot > 0 and p_unk == p_tot:
+            p7_sentences.append(
+                f"RS Prima Insan Mulia mulai bekerja sama dengan BPJS Kesehatan per 1 November 2026. "
+                f"Pada periode pelaporan terdapat {p_tot} data pendaftaran dari RS Prima Insan Mulia, namun tanggal Entry belum terisi lengkap sehingga data tersebut dicatat pada kolom Error/Tgl Kosong."
+            )
+        elif p_tot > 0 and p_err > 0:
+            p7_sentences.append(
+                f"RS Prima Insan Mulia mulai bekerja sama dengan BPJS Kesehatan per 1 November 2026 dengan {p_tot} data pendaftaran pada periode pelaporan ({p_err} data dicatat pada kolom Error/Tgl Kosong)."
+            )
+        elif p_tot > 0:
+            p7_sentences.append(
+                f"RS Prima Insan Mulia mulai bekerja sama dengan BPJS Kesehatan per 1 November 2026 dengan {p_tot} data pendaftaran yang telah tercatat pada periode pelaporan."
             )
         else:
-            unk_rows_list = bbl_persalinan[bbl_persalinan["BBL Tidak Diketahui"] > 0]
-            unk_detail_pairs = "; ".join(
-                f"{r['Nama FKRTL']} ({int(r['BBL Valid Tanggal'])}+{int(r['BBL Tidak Diketahui'])}={int(r['BBL Total'])})"
-                for _, r in unk_rows_list.iterrows()
+            p7_sentences.append(
+                "RS Prima Insan Mulia mulai bekerja sama dengan BPJS Kesehatan per 1 November 2026 dan pada periode pelaporan belum terdapat data entry Bayi Baru Lahir."
             )
-            unknown_note = (
-                f" Catatan kelengkapan file BBL.xlsx: terdapat {fmt_int_id(total_unknown_fkrtl)} entri berstatus Tidak Diketahui (Tanggal Entry kosong pada file sumber) "
-                f"yang tidak diisi secara artifisial dan tetap masuk Total Data sebagai pembagi % Tepat, % Risiko, serta Rata-rata Skor; rincian (Terhitung+Tidak Diketahui=Total Data): {unk_detail_pairs}."
-            )
-    else:
-        unknown_note = " Seluruh Total Data memiliki tanggal entry valid dan menjadi pembagi perhitungan % Tepat, % Risiko, serta Rata-rata Skor."
-    n[7] = (
-        f"Berdasarkan Tabel 7 mengenai Pemanfaatan Fitur Pendaftaran Bayi Baru Lahir pada Aplikasi SIPP periode {month_name} {year}, "
-        f"terdapat {len(bbl_zero)} FKRTL persalinan tanpa entri BBL pada data yang dipetakan ({zero_txt}), "
-        f"sedangkan {len(bbl_non)} FKRTL dikategorikan sebagai FKRTL Non Persalinan ({non_txt}).\n\n"
-        f"Selain itu, masih terdapat beberapa FKRTL dengan persentase risiko keterlambatan entry data Bayi Baru Lahir lebih dari 7 (tujuh) hari sejak tanggal kelahiran atau entry sebelum tanggal lahir. "
-        f"Persentase risiko tertinggi berdasarkan data yang berhasil dipetakan terdapat pada {top_risk_txt}.{unknown_note}\n\n"
-        f"Sehubungan dengan hal tersebut, diharapkan seluruh FKRTL dapat meningkatkan kepatuhan dalam melakukan entry data Bayi Baru Lahir dari ibu yang menjalani persalinan di masing-masing FKRTL pada hari kelahiran atau paling lambat 3 (tiga) hari setelah kelahiran. "
-        f"Selain itu, FKRTL diharapkan dapat mempertahankan dan meningkatkan pemanfaatan fitur pendaftaran Bayi Baru Lahir pada Aplikasi SIPP guna mendukung ketepatan dan kelancaran proses administrasi kepesertaan JKN sejak awal kelahiran."
+
+    if len(bbl_non):
+        p7_sentences.append(
+            f"Sementara itu, {_join_id(bbl_non['Nama FKRTL'])} dikategorikan sebagai FKRTL Non Persalinan."
+        )
+
+    p7_sentences.append(
+        "Selain keterlambatan entry lebih dari 7 (tujuh) hari, kolom Error/Tgl Kosong mencakup data yang tanggal Entry, Approval, atau Lahir Bayi tidak lengkap serta data dengan tanggal entry sebelum tanggal lahir, dan seluruhnya tetap dimasukkan dalam Total Data sehingga tidak hilang dari evaluasi."
     )
+
+    p7_para1 = " ".join(p7_sentences)
+    p7_para2 = (
+        "Sehubungan dengan hal tersebut, diharapkan seluruh FKRTL dapat memastikan kelengkapan pengisian tanggal lahir, tanggal entry, dan tanggal approval pada Aplikasi SIPP, "
+        "serta melakukan entry data Bayi Baru Lahir pada hari kelahiran atau paling lambat 3 (tiga) hari setelah kelahiran guna mendukung ketepatan proses administrasi kepesertaan JKN sejak awal kelahiran."
+    )
+    n[7] = f"{p7_para1}\n\n{p7_para2}"
 
     # 8. Denda Ranap (1 paragraf)
     den_non = d[d["Denda Target Disp"] == "Non Ranap"]
@@ -1339,7 +1515,7 @@ def build_table_rows_dict(d):
         "headers": [
             "No", "Nama Faskes", "Total Data", "Tepat Hari Lahir", "Terlambat ≤3 Hari",
             "Terlambat >3–7 Hari", "Terlambat >7–28 Hari", "Terlambat >28 Hari",
-            "Error (Entry sebelum lahir)", "% Tepat", "% Risiko (>7 hari + error)",
+            "Error/Tgl Kosong", "% Tepat", "% Risiko (>7 hari + error)",
             "Total Skor", "Rata-rata Skor",
         ],
         "rows": t7_rows,
@@ -1547,7 +1723,7 @@ def generate_docx(
     tanggal,
     penandatangan,
     template_path=TEMPLATE_DOCX_PATH,
-    include_bbl_unknown_col_word=True,
+    include_bbl_unknown_col_word=False,
 ):
     if not os.path.exists(template_path):
         raise FileNotFoundError(
@@ -1619,16 +1795,19 @@ def generate_docx(
         tbl = doc.tables[t_idx - 1]
         hdr_count = 2 if t_idx == 7 else 1
         rows_to_write = built_tables[t_idx]["rows"]
-        if t_idx == 7 and include_bbl_unknown_col_word:
-            _insert_unknown_col_table7(tbl)
-            rows_t7_14 = []
-            for idx_r, (_, rr) in enumerate(d.iterrows()):
-                br = list(rows_to_write[idx_r])
-                if bool(rr["BBL Non Persalinan"]):
-                    rows_t7_14.append(br[:9] + ["Non Persalinan"] + br[9:])
-                else:
-                    rows_t7_14.append(br[:9] + [int(rr["BBL Tidak Diketahui"])] + br[9:])
-            rows_to_write = rows_t7_14
+        if t_idx == 7:
+            if include_bbl_unknown_col_word:
+                _insert_unknown_col_table7(tbl)
+                rows_t7_14 = []
+                for idx_r, (_, rr) in enumerate(d.iterrows()):
+                    br = list(rows_to_write[idx_r])
+                    if bool(rr["BBL Non Persalinan"]):
+                        rows_t7_14.append(br[:9] + ["Non Persalinan"] + br[9:])
+                    else:
+                        rows_t7_14.append(br[:9] + [int(rr["BBL Tidak Diketahui"])] + br[9:])
+                rows_to_write = rows_t7_14
+            elif len(tbl.rows) > 1 and len(tbl.rows[1].cells) > 8:
+                _set_cell_text_preserve_format(tbl.rows[1].cells[8], "Error/Tgl Kosong")
         _populate_template_table(tbl, hdr_count, rows_to_write, merge_non_persalinan=(t_idx == 7))
 
     # 3. Perbarui narasi di bawah setiap tabel pada template secara terstruktur (mempertahankan kriteria penilaian)
@@ -1818,11 +1997,7 @@ with st.sidebar:
         value=True,
         help="Hanya aktif bila tervalidasi bukti pola DD/MM ↔ MM/DD tertukar dari data sumber BBL. Baris tanpa Tanggal Entry tetap tidak diisi (Tidak Diketahui).",
     )
-    include_bbl_unknown_word = st.toggle(
-        "Sertakan kolom Tidak Diketahui (Tgl Kosong) di Tabel 7 Word (14 kolom)",
-        value=True,
-        help="Default ON (14 kolom agar penjumlahan kolom kategori + Tidak Diketahui sama dengan Total Data di Word). Matikan untuk format 13 kolom template Oktober 2026.",
-    )
+    include_bbl_unknown_word = False
 
 c1, c2 = st.columns(2)
 with c1:
@@ -1889,6 +2064,12 @@ if has_main or has_bbl:
         bbl_meta = st.session_state.get("_bbl_meta")
 
         if bbl_meta is not None:
+            if bbl_meta.get("recovered_csv_rows", 0) > 0:
+                st.info(
+                    f"Pemulihan baris CSV bergeser: **{bbl_meta['recovered_csv_rows']:,}** baris lanjutan yang kolomnya bergeser ke kiri "
+                    f"berhasil dikembalikan ke posisi kolom `User Entry` dan tanggal aslinya "
+                    f"({bbl_meta.get('dropped_shell_rows', 0):,} baris cangkang terpotong/kosong digabungkan)."
+                )
             if bbl_meta["missing_entry_count"] > 0:
                 broken_note = ""
                 if (
@@ -1946,11 +2127,21 @@ if has_main or has_bbl:
                 f"Mode BBL Saja: Data BBL terbaca {bbl_meta['total_rows']:,} baris (sheet `{bbl_meta['sheet_name']}`). "
                 f"Upload Excel Capaian Feedback lalu klik **Proses Data** untuk menggabungkan ke 12 tabel dan membuat surat Word."
             )
-            bbl_only_df = build_bbl_only_summary(bbl_df)
-            st.subheader("Rekapitulasi Data BBL (Seluruh Faskes Entry)")
+            st.subheader("Rekapitulasi Data BBL")
+            sort_choice = st.selectbox(
+                "Tampilan & Urutan Faskes",
+                options=[
+                    ("fkrtl_33", "Sesuai Urutan 33 FKRTL (Gambar No 3)"),
+                    ("fkrtl_33_plus_other", "33 FKRTL + Faskes Lainnya (Puskesmas/Lainnya di bawah)"),
+                    ("by_total_desc", "Semua Faskes Entry (Urut Total Data Terbanyak)"),
+                ],
+                format_func=lambda opt: opt[1],
+                key="bbl_only_sort_mode",
+            )
+            bbl_only_df = build_bbl_only_summary(bbl_df, sort_mode=sort_choice[0])
             st.dataframe(bbl_only_df, width="stretch", hide_index=True)
             st.caption(
-                "Catatan: `Cek Jumlah Rincian` = penjumlahan `Tepat Hari Lahir` s.d. `Error` + `Tidak Diketahui`, yang selalu sama dengan `Total Data`."
+                "Catatan: `Cek Jumlah Rincian` = penjumlahan `Tepat Hari Lahir` s.d. `Terlambat >28 Hari` + `Error/Tgl Kosong`, yang selalu sama dengan `Total Data`."
             )
             unk_rows = bbl_df[bbl_df["Tanggal Entry"].isna()]
             if len(unk_rows):
@@ -2196,15 +2387,15 @@ if has_main or has_bbl:
                     ov_t7 = b3.number_input(">3–7 Hari", min_value=0, value=int(cur_bbl_row["BBL >3–7 Hari"]), key=f"ov_t7_{sel_bbl_kode}")
                     ov_t28 = b4.number_input(">7–28 Hari", min_value=0, value=int(cur_bbl_row["BBL >7–28 Hari"]), key=f"ov_t28_{sel_bbl_kode}")
                     ov_tmore = b5.number_input(">28 Hari", min_value=0, value=int(cur_bbl_row["BBL >28 Hari"]), key=f"ov_tm_{sel_bbl_kode}")
-                    ov_err = b6.number_input("Error", min_value=0, value=int(cur_bbl_row["BBL Error"]), key=f"ov_err_{sel_bbl_kode}")
-                    ov_unk = b7.number_input("Tidak Diketahui", min_value=0, value=int(cur_bbl_row["BBL Tidak Diketahui"]), key=f"ov_unk_{sel_bbl_kode}")
+                    ov_err = b6.number_input("Error (<Lahir)", min_value=0, value=int(cur_bbl_row["BBL Error Sebelum"]), key=f"ov_err_{sel_bbl_kode}")
+                    ov_unk = b7.number_input("Tgl Kosong", min_value=0, value=int(cur_bbl_row["BBL Tidak Diketahui"]), key=f"ov_unk_{sel_bbl_kode}")
 
                     if st.button("Terapkan Koreksi BBL Tabel 7"):
                         asli_str = (
                             f"Total={int(cur_bbl_row['BBL Total'])}, Tepat={int(cur_bbl_row['BBL Tepat'])}, "
                             f"≤3={int(cur_bbl_row['BBL ≤3 Hari'])}, >3-7={int(cur_bbl_row['BBL >3–7 Hari'])}, "
                             f">7-28={int(cur_bbl_row['BBL >7–28 Hari'])}, >28={int(cur_bbl_row['BBL >28 Hari'])}, "
-                            f"Err={int(cur_bbl_row['BBL Error'])}, Unk={int(cur_bbl_row['BBL Tidak Diketahui'])}"
+                            f"Error/Tgl Kosong={int(cur_bbl_row['BBL Error'])}"
                         )
                         new_tot = int(ov_tepat + ov_t3 + ov_t7 + ov_t28 + ov_tmore + ov_err + ov_unk)
                         kor_str = (
@@ -2252,23 +2443,10 @@ if has_main or has_bbl:
                                 f"(contoh: Oktober = 31 hari, November = 30 hari, Februari = 28/29 hari)."
                             )
                         if t_idx == 7:
-                            # Di Preview UI, tampilkan kolom Tidak Diketahui & Jumlah Rincian agar Tepat..Error + Tidak Diketahui == Total Data terlihat langsung
-                            prev_t7_rows = []
-                            for idx_r, (_, rr) in enumerate(data.iterrows()):
-                                base_r = list(tbl_info["rows"][idx_r])
-                                if bool(rr["BBL Non Persalinan"]):
-                                    prev_t7_rows.append(base_r[:9] + ["Non Persalinan"] + base_r[9:])
-                                else:
-                                    prev_t7_rows.append(base_r[:9] + [int(rr["BBL Tidak Diketahui"])] + base_r[9:])
-                            prev_t7_headers = (
-                                tbl_info["headers"][:9]
-                                + ["Tidak Diketahui (Tgl Kosong)"]
-                                + tbl_info["headers"][9:]
-                            )
-                            st.dataframe(pd.DataFrame(prev_t7_rows, columns=prev_t7_headers), width="stretch", hide_index=True)
+                            st.dataframe(pd.DataFrame(tbl_info["rows"], columns=tbl_info["headers"]), width="stretch", hide_index=True)
                             st.info(
-                                "Penjelasan jumlah baris: pada tampilan Preview di atas, **Total Data = Tepat + ≤3 Hari + >3–7 Hari + >7–28 Hari + >28 Hari + Error + Tidak Diketahui (Tgl Kosong)**. "
-                                "Pada ekspor Word, Tabel 7 tetap memakai 13 kolom sesuai template Word Oktober 2026 dan rincian `Tidak Diketahui` dijelaskan pada narasi di bawah tabel."
+                                "Penjelasan kolom `Error/Tgl Kosong`: kolom ini menggabungkan data dengan tanggal lahir/entry/approval belum lengkap (tgl kosong) "
+                                "dan data tanggal entry sebelum tanggal lahir. **Total Data = Tepat + ≤3 Hari + >3–7 Hari + >7–28 Hari + >28 Hari + Error/Tgl Kosong**."
                             )
                             unk_fkrtl = data[(~data["BBL Non Persalinan"]) & (data["BBL Tidak Diketahui"] > 0)]
                             if len(unk_fkrtl) and bbl_df is not None:
@@ -2294,7 +2472,7 @@ if has_main or has_bbl:
                                         hide_index=True,
                                     )
                             st.caption(
-                                "Rumus Skor Tabel 7: Total Skor = 10×Tepat + 7×(≤3 Hari) + 4×(>3–7 Hari) + 1×(>7–28 Hari) + 0×(>28 Hari) + 0×Error. "
+                                "Rumus Skor Tabel 7: Total Skor = 10×Tepat + 7×(≤3 Hari) + 4×(>3–7 Hari) + 1×(>7–28 Hari) + 0×(>28 Hari) + 0×(Error/Tgl Kosong). "
                                 "Denominator % Tepat, % Risiko (>7 hari + error), dan Rata-rata Skor adalah Total Data."
                             )
                         else:
